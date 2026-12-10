@@ -33,6 +33,12 @@ Motor create_motor(uint16_t can_id, uint16_t feedback_can_id) {
 HAL_StatusTypeDef send_motor_command(
     FDCAN_HandleTypeDef * hfdcan,
     Motor * motor) {
+    if (hfdcan == NULL || motor == NULL)
+        return HAL_ERROR;
+
+    if (motor -> interlock_active)
+        return HAL_ERROR;
+
     FDCAN_TxHeaderTypeDef tx = {
         0
     };
@@ -47,11 +53,10 @@ HAL_StatusTypeDef send_motor_command(
 
     tx.Identifier = motor -> can_id;
 
-    // just trust chatgpt on this
     tx.IdType = FDCAN_STANDARD_ID;
     tx.TxFrameType = FDCAN_DATA_FRAME;
     tx.DataLength = FDCAN_DLC_BYTES_8;
-    tx.ErrorStateIndicator = FDCAN_ESI_PASSIVE;
+    tx.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
     tx.BitRateSwitch = FDCAN_BRS_OFF;
     tx.FDFormat = FDCAN_CLASSIC_CAN;
     tx.TxEventFifoControl = FDCAN_NO_TX_EVENTS;
@@ -66,6 +71,9 @@ HAL_StatusTypeDef send_motor_command(
  * @param data  Pointer to the received CAN data bytes.
  */
 void read_motor_feedback(Motor * motor, uint8_t * data) {
+    if (motor == NULL || data == NULL)
+        return;
+
     // combine two numbers into 1: 0x12 and 0x34 -> 0x1234
     motor -> encoder_angle =
         ((uint16_t) data[0] << 8) | data[1];
@@ -95,6 +103,9 @@ void read_motor_feedback(Motor * motor, uint8_t * data) {
 uint8_t validate_motor_feedback(
     Motor * motor,
     FDCAN_RxHeaderTypeDef * header) {
+    if (motor == NULL || header == NULL)
+        return 0;
+
     // is it meant for motor? (if diff. can id)
     if (header -> Identifier != motor -> feedback_can_id)
         return 0;
@@ -105,6 +116,9 @@ uint8_t validate_motor_feedback(
 
     // is it a standard CAN frame?
     if (header -> IdType != FDCAN_STANDARD_ID)
+        return 0;
+
+    if (header -> RxFrameType != FDCAN_DATA_FRAME)
         return 0;
 
     return 1; // true
@@ -118,6 +132,9 @@ uint8_t validate_motor_feedback(
  * @return 1 if feedback is missing or stale, 0 otherwise.
  */
 uint8_t check_motor_feedback_timeout(Motor * motor) {
+    if (motor == NULL)
+        return 1;
+
     if (!motor -> has_valid_feedback)
         return 1; // No feedback received yet
 
@@ -136,7 +153,10 @@ uint8_t check_motor_feedback_timeout(Motor * motor) {
  * @param active Interlock state (1 = active, 0 = inactive).
  */
 void set_motor_interlock(Motor * motor, uint8_t active) {
-    motor -> interlock_active = active;
+    if (motor == NULL)
+        return;
+
+    motor -> interlock_active = (active != 0U);
 
     if (active) {
         motor -> command_raw = 0;
@@ -152,5 +172,29 @@ void set_motor_interlock(Motor * motor, uint8_t active) {
  * @param motor Pointer to the motor structure.
  */
 void stop_motor(Motor * motor) {
-    motor -> command_raw = 0;
+    if (motor != NULL)
+        motor -> command_raw = 0;
+}
+
+/**
+ * @brief Sets a clamped motor command.
+ *
+ * @param motor       Pointer to the motor structure.
+ * @param command_raw Requested raw CAN motor command.
+ */
+void set_motor_command(Motor * motor, int16_t command_raw) {
+    if (motor == NULL)
+        return;
+
+    if (motor -> interlock_active) {
+        motor -> command_raw = 0;
+        return;
+    }
+
+    if (command_raw > MOTOR_COMMAND_MAX_RAW)
+        command_raw = MOTOR_COMMAND_MAX_RAW;
+    else if (command_raw < -MOTOR_COMMAND_MAX_RAW)
+        command_raw = -MOTOR_COMMAND_MAX_RAW;
+
+    motor -> command_raw = command_raw;
 }

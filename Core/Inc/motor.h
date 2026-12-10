@@ -4,6 +4,7 @@
 #include "main.h"  // Gives both motor.h and motor.c access to uint16_t, HAL_StatusTypeDef, FDCAN types
 
 #define MOTOR_STALE_MS 100U
+#define MOTOR_COMMAND_MAX_RAW 16384
 
 /**
  * @brief Stores the configuration, feedback and command state of a motor.
@@ -28,5 +29,6 @@ uint8_t validate_motor_feedback(Motor *motor, FDCAN_RxHeaderTypeDef *header);
 uint8_t check_motor_feedback_timeout(Motor *motor);
 void set_motor_interlock(Motor *motor, uint8_t active);
 void stop_motor(Motor *motor);
+void set_motor_command(Motor *motor, int16_t command_raw);
 
 #endif /* MOTOR_H_ */

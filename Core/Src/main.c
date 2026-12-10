@@ -3,6 +3,8 @@
 
 // Motor instance
 Motor motor;
+#define MOTOR_TEST_COMMAND_RAW 1000
+static int16_t motor_command_direction = -1;
 
 COM_InitTypeDef BspCOMInit;
 
@@ -166,6 +168,13 @@ void setup(void) {
     }
 
     BSP_LED_Init(LED_GREEN);
+    BSP_LED_Off(LED_GREEN);
+    for (uint8_t flash = 0U; flash < 3U; flash++) {
+        BSP_LED_On(LED_GREEN);
+        HAL_Delay(100U);
+        BSP_LED_Off(LED_GREEN);
+        HAL_Delay(100U);
+    }
     BSP_PB_Init(BUTTON_USER, BUTTON_MODE_EXTI);
 
     // Initialise motor CAN identifiers.
@@ -188,18 +197,25 @@ void setup(void) {
 }
 
 void loop(void) {
-
     if (BspButtonState == BUTTON_PRESSED) {
         BspButtonState = BUTTON_RELEASED;
-        BSP_LED_Toggle(LED_GREEN);
-        motor.command_raw = 0;
+        motor_command_direction = -motor_command_direction;
     }
-    // Read hardware interlock state.
-    // Assumes HIGH means the interlock is triggered.
-    uint8_t interlock_active =
-        (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_SET);
 
-    set_motor_interlock(&motor, interlock_active);
+    // PC13 is the Nucleo user button on this board.
+    // HIGH while pressed means a motor command may be requested.
+    uint8_t motor_command_requested =
+        (BSP_PB_GetState(BUTTON_USER) == GPIO_PIN_SET);
+
+    set_motor_interlock(&motor, 0U);
+
+    if (motor_command_requested) {
+        set_motor_command(
+            &motor,
+            (int16_t)(motor_command_direction * MOTOR_TEST_COMMAND_RAW));
+    } else {
+        stop_motor(&motor);
+    }
 
     // Check whether motor feedback has timed out.
     if (check_motor_feedback_timeout(&motor))
@@ -214,8 +230,16 @@ void loop(void) {
     {
         if (send_motor_command(&hfdcan1, &motor) != HAL_OK)
         {
-            // Handle CAN transmission queue error.
+            BSP_LED_Off(LED_GREEN);
         }
+        else
+        {
+            BSP_LED_On(LED_GREEN);
+        }
+    }
+    else
+    {
+        BSP_LED_Off(LED_GREEN);
     }
 
     // Add other non-blocking application tasks here.
