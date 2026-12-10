@@ -13,6 +13,12 @@ __IO uint32_t BspButtonState = BUTTON_RELEASED; // volatile
 // CAN receive variables
 FDCAN_RxHeaderTypeDef rxHeader;
 uint8_t rxData[8];
+static volatile uint32_t feedback_frames_received;
+static volatile uint32_t invalid_feedback_frames;
+static volatile uint32_t feedback_read_errors;
+static uint32_t tx_messages_queued;
+static uint32_t tx_queue_errors;
+static HAL_StatusTypeDef last_tx_status = HAL_OK;
 
 /**
 - @brief  Configures the system clock.
@@ -166,6 +172,7 @@ void setup(void) {
     if (BSP_COM_Init(COM1, &BspCOMInit) != BSP_ERROR_NONE) {
         Error_Handler();
     }
+    BSP_COM_SelectLogPort(COM1);
 
     BSP_LED_Init(LED_GREEN);
     BSP_LED_Off(LED_GREEN);
@@ -194,12 +201,15 @@ void setup(void) {
     {
         Error_Handler();
     }
+
+    printf("\r\nMotor controller ready: CAN TX=0x200 RX=0x201, 115200 baud\r\n");
 }
 
 void loop(void) {
     if (BspButtonState == BUTTON_PRESSED) {
         BspButtonState = BUTTON_RELEASED;
         motor_command_direction = -motor_command_direction;
+        printf("Button pressed; direction=%d\r\n", motor_command_direction);
     }
 
     // PC13 is the Nucleo user button on this board.
@@ -218,28 +228,75 @@ void loop(void) {
     }
 
     // Check whether motor feedback has timed out.
-    if (check_motor_feedback_timeout(&motor))
-    {
+    uint8_t feedback_timed_out = check_motor_feedback_timeout(&motor);
+    if (feedback_timed_out) {
         stop_motor(&motor);
     }
 
     // Only queue a command when the interlock is inactive
     // and feedback is recent.
-    if (!motor.interlock_active &&
-        !check_motor_feedback_timeout(&motor))
-    {
-        if (send_motor_command(&hfdcan1, &motor) != HAL_OK)
-        {
+    if (!motor.interlock_active && !feedback_timed_out) {
+        last_tx_status = send_motor_command(&hfdcan1, &motor);
+        if (last_tx_status != HAL_OK) {
+            tx_queue_errors++;
             BSP_LED_Off(LED_GREEN);
-        }
-        else
-        {
+        } else {
+            tx_messages_queued++;
             BSP_LED_On(LED_GREEN);
         }
-    }
-    else
-    {
+    } else {
         BSP_LED_Off(LED_GREEN);
+    }
+
+    static uint32_t last_status_log_ms;
+    uint32_t now_ms = HAL_GetTick();
+    if ((now_ms - last_status_log_ms) >= 1000U) {
+        last_status_log_ms = now_ms;
+
+        FDCAN_ProtocolStatusTypeDef protocol_status = {0};
+        FDCAN_ErrorCountersTypeDef error_counters = {0};
+        HAL_StatusTypeDef protocol_status_result =
+            HAL_FDCAN_GetProtocolStatus(&hfdcan1, &protocol_status);
+        HAL_StatusTypeDef error_counters_result =
+            HAL_FDCAN_GetErrorCounters(&hfdcan1, &error_counters);
+        uint32_t feedback_age_ms = motor.has_valid_feedback
+            ? now_ms - motor.last_update_ms
+            : UINT32_MAX;
+
+        printf(
+            "t=%lu btn=%s dir=%d cmd=%d fb=%lu age=%lu rpm=%d cur=%d "
+            "txq=%lu txerr=%lu lasttx=%d free=%lu busoff=%lu "
+            "tec=%lu rec=%lu lec=%lu\r\n",
+            (unsigned long)now_ms,
+            motor_command_requested ? "held" : "released",
+            motor_command_direction,
+            motor.command_raw,
+            (unsigned long)feedback_frames_received,
+            (unsigned long)feedback_age_ms,
+            motor.speed_rpm,
+            motor.current_raw,
+            (unsigned long)tx_messages_queued,
+            (unsigned long)tx_queue_errors,
+            (int)last_tx_status,
+            (unsigned long)HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan1),
+            (unsigned long)(protocol_status_result == HAL_OK
+                ? protocol_status.BusOff
+                : UINT32_MAX),
+            (unsigned long)(error_counters_result == HAL_OK
+                ? error_counters.TxErrorCnt
+                : UINT32_MAX),
+            (unsigned long)(error_counters_result == HAL_OK
+                ? error_counters.RxErrorCnt
+                : UINT32_MAX),
+            (unsigned long)(protocol_status_result == HAL_OK
+                ? protocol_status.LastErrorCode
+                : UINT32_MAX));
+        if (invalid_feedback_frames != 0U || feedback_read_errors != 0U) {
+            printf(
+                "RX invalid=%lu read_errors=%lu\r\n",
+                (unsigned long)invalid_feedback_frames,
+                (unsigned long)feedback_read_errors);
+        }
     }
 
     // Add other non-blocking application tasks here.
@@ -276,6 +333,7 @@ void HAL_FDCAN_RxFifo0Callback(
                 &rxHeader,
                 rxData) != HAL_OK)
         {
+            feedback_read_errors++;
             return;
         }
 
@@ -283,6 +341,9 @@ void HAL_FDCAN_RxFifo0Callback(
         if (validate_motor_feedback(&motor, &rxHeader))
         {
             read_motor_feedback(&motor, rxData);
+            feedback_frames_received++;
+        } else {
+            invalid_feedback_frames++;
         }
     }
 }
