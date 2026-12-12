@@ -4,7 +4,7 @@
 #define PID_DEFAULT_KP                 20.0f
 #define PID_DEFAULT_KI                  0.5f
 #define PID_DEFAULT_KD                  0.2f
-#define PID_DEFAULT_OUTPUT_LIMIT_RAW  ((float)CURRENT_LIMIT_RAW)
+#define PID_DEFAULT_OUTPUT_LIMIT_RAW  ((float)C610_CURRENT_MAX_RAW)
 #define PID_DEFAULT_INTEGRAL_LIMIT     600.0f
 
 /*

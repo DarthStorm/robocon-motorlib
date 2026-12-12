@@ -1,4 +1,5 @@
 #include "motor.h"
+#include "current_control.h"
 
 /**
  * @brief Creates and initialises a Motor structure.
@@ -183,26 +184,29 @@ void set_motor_interlock(Motor * motor, uint8_t active) {
 
     motor -> interlock_active = (active != 0U);
 
-    if (active) {
+    if (motor->interlock_active) {
+        motor->command_raw = 0;
         current_controller_set_target(&motor->current_controller, 0);
     }
 }
 
 
 /**
- * @brief Requests zero current; the output setpoint ramps down to zero.
+ * @brief Immediately clears the raw motor command and ramp target.
  *
  * This changes the software command only.
  *
  * @param motor Pointer to the motor structure.
  */
 void stop_motor(Motor * motor) {
-    if (motor != NULL)
+    if (motor != NULL) {
+        motor->command_raw = 0;
         current_controller_set_target(&motor->current_controller, 0);
+    }
 }
 
 /**
- * @brief Sets the requested current target; the controller clamps and ramps it.
+ * @brief Sets an immediate raw command, clamped to the C610 protocol range.
  *
  * @param motor       Pointer to the motor structure.
  * @param command_raw Requested C610 current in raw counts (10000 = 10 A).
@@ -211,10 +215,18 @@ void set_motor_command(Motor * motor, int16_t command_raw) {
     if (motor == NULL)
         return;
 
-    if (motor -> interlock_active)
-        command_raw = 0;
+    if (motor->interlock_active) {
+        motor->command_raw = 0;
+        current_controller_set_target(&motor->current_controller, 0);
+        return;
+    }
 
-    current_controller_set_target(&motor->current_controller, command_raw);
+    if (command_raw > C610_CURRENT_MAX_RAW)
+        command_raw = C610_CURRENT_MAX_RAW;
+    else if (command_raw < -C610_CURRENT_MAX_RAW)
+        command_raw = -C610_CURRENT_MAX_RAW;
+
+    motor->command_raw = command_raw;
 }
 
 /** Advances the capped current output using the elapsed control time. */
@@ -283,12 +295,11 @@ void update_motor_position_control(Motor *motor, uint32_t elapsed_ms) {
     stalled = ((motor->speed_rpm >= -3 && motor->speed_rpm <= 3) &&
                (error_deg > 1.0f || error_deg < -1.0f));
 
-    /* PID calculates a capped current request; set_motor_command stores it as
-     * the target for the existing current limiter/ramp, never as a CAN payload. */
+    /* PID output becomes the target for the retained ramp module. */
     current_target_raw = position_controller_update(
         &motor->position_pid,
         measured_deg,
         (float)elapsed_ms / 1000.0f,
         stalled);
-    set_motor_command(motor, current_target_raw);
+    current_controller_set_target(&motor->current_controller, current_target_raw);
 }

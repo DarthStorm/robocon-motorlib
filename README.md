@@ -1,148 +1,120 @@
 # robocon-motorlib
 
-STM32G474RE firmware for bench testing a RoboMaster M2006 motor driven by a
-C610 ESC. It receives encoder/speed feedback over classic CAN, computes a
-gripper position PID current request, limits and ramps that request, then sends
-the motor command over FDCAN1.
+STM32G474RE firmware for a NUCLEO-G474RE bench test of a RoboMaster M2006
+motor with a C610 ESC. The active control loop sends a direct constant current
+command over classic CAN through FDCAN1. Position PID and current ramp modules
+remain available but are bypassed by the active bench loop.
 
-## Hardware and bus setup
+## Hardware and CAN protocol
 
-- Target: STM32G474RE on the NUCLEO-G474RE board.
-- System clock: 170 MHz. `SystemClock_Config()` uses the 16 MHz HSI and PLL
-  settings `PLLM=4`, `PLLN=85`, `PLLR=2`, with AHB/APB1/APB2 undivided.
-- CAN: classic CAN on FDCAN1, nominal rate 1 Mbit/s. The FDCAN kernel clock
-  selects PCLK1 (170 MHz); nominal prescaler 10, segment 1 = 14, segment 2 = 2,
-  and SJW = 1. This gives a 17 MHz time-quantum clock and 17 quanta per bit.
-- FDCAN1 uses PA11 as RX and PA12 as TX (configured in
-  `Core/Src/stm32g4xx_hal_msp.c`).
-- Motor command CAN ID: `0x200`. Feedback CAN ID: `0x201`.
-- Frames use standard 11-bit IDs, classic CAN data frames, and an 8-byte
-  payload. The command uses the first two bytes for the signed current value,
-  most significant byte first; the remaining bytes are zero. The feedback
-  filter accepts standard ID `0x201` into RX FIFO0.
+- MCU: STM32G474RE, system clock configured to 170 MHz.
+- FDCAN1: classic CAN at 1 Mbit/s. Current nominal settings are prescaler 10,
+  segment 1 = 14, segment 2 = 2, SJW = 1, and PCLK1 kernel clock at 170 MHz.
+- Connect FDCAN1 TX/RX (PA12/PA11) through an external CAN transceiver to the
+  CAN bus.
+- Motor command: standard CAN ID `0x200`. Feedback: standard CAN ID `0x201`,
+  accepted into RX FIFO0.
+- The command is an 8-byte classic CAN data frame. Its signed raw current is
+  packed most-significant byte first into bytes 0 and 1; the other bytes are
+  zero.
+- C610 scale: ±10000 raw counts = ±10 A, or 1 mA per raw count. The software
+  command clamp now uses this protocol range; there is no 1200-count (1.2 A)
+  software cap.
 
-`main.c` flashes the green LED three times during startup. During operation it
-keeps the LED on while a motor command is successfully queued to the FDCAN TX
-FIFO and turns it off when queuing fails, feedback is stale, or the interlock
-is active. This indicates local queuing status, not confirmation that the ESC
-received or acted on the command.
+## Direct bench test
 
-## Control path
+The settings near the top of `Core/Src/main.c` are:
 
-```text
-CAN feedback (0x201)
-  -> motor.c: decode and unwrap encoder; update speed/current/temperature
-  -> position_control.c: angle error -> capped PID current request
-  -> current_control.c: hard current clamp and slew ramp
-  -> motor.c: pack command (0x200)
-  -> FDCAN1 TX FIFO
+```c
+#define BENCH_CURRENT_RAW       1200
+#define BENCH_CURRENT_DIRECTION 1
 ```
 
-### Encoder and output angle
+`BENCH_CURRENT_RAW` is the requested magnitude; `BENCH_CURRENT_DIRECTION`
+must be `+1` or `-1`. The setter clamps the signed result to ±10000 raw counts.
+The Nucleo user button on PC13 is configured for EXTI. Each press toggles the
+direction, and holding the button enables the command. Releasing the button
+calls `stop_motor()` and immediately sets `command_raw` to zero. The button's
+pressed state is read as `GPIO_PIN_SET`.
 
-The feedback encoder field is 13-bit, with counts from 0 through 8191 and 8192
-counts per rotor revolution. `read_motor_feedback()` compares each new count
-with the prior count and adds the shortest signed delta to
-`encoder_unwrapped_ticks`, producing a continuous multi-turn count across the
-wrap boundary. This assumes the rotor moves less than half a revolution
-between feedback samples; longer gaps make direction/turn count ambiguous.
+`MOTOR_STALE_MS` is 100 ms. If no valid `0x201` feedback has arrived, or the
+last valid feedback is older than this timeout, the loop clears `command_raw`
+and skips transmission. `set_motor_interlock()` also clears the command when
+the interlock is activated, and `send_motor_command()` refuses to transmit
+while it is active. The loop no longer resets the interlock inactive on every
+iteration; it starts inactive from `create_motor()` and remains available to
+application code.
 
-The gearbox is treated as 36:1. `get_motor_output_angle_deg()` computes:
+When the button is released but feedback is fresh and the interlock is clear,
+the loop can send a zero-current frame. The green LED indicates whether the
+frame was queued to the FDCAN TX FIFO, not whether the ESC received it or the
+motor moved.
 
-```text
-output angle (degrees) = unwrapped rotor ticks * 360 / (8192 * 36)
-```
+## Re-enabling PID and current ramp
 
-Position targets and measured angles are in output-shaft degrees. The encoder
-coordinate is relative to its initial count; firmware does not home the
-gripper or establish a calibrated mechanical zero.
+The modules are in `Core/Inc/position_control.h`,
+`Core/Src/position_control.c`, `Core/Inc/current_control.h`, and
+`Core/Src/current_control.c`. `Motor` contains both controller states, and
+`create_motor()` initializes them. The active `main.c` loop currently does not
+call the PID or ramp update functions.
 
-### PID, current cap, and ramp
+To restore position control:
 
-`position_control.c` implements a discrete PID. With target and measured angle
-in degrees and measured loop interval `dt_seconds`:
+1. After valid encoder feedback arrives, set the initial hold angle with
+   `set_motor_position_target_deg()`; adjust later targets with the same API.
+2. `motor.c` unwraps the 13-bit rotor encoder (8192 counts per revolution) and
+   converts it to output-shaft degrees using the 36:1 gearbox:
+   `unwrapped_ticks * 360 / (8192 * 36)`. Keep this coordinate consistent for
+   target and measured angle.
+3. In the loop, calculate elapsed milliseconds and call
+   `update_motor_position_control(&motor, elapsed_ms)`, followed by
+   `update_motor_current_ramp(&motor, elapsed_ms)`. The PID result becomes the
+   current-ramp target; the ramped output is stored in `command_raw` for the
+   existing CAN sender.
+4. Keep the held-button, `interlock_active`, and feedback-timeout checks ahead
+   of transmission. On release or a safety cutoff, reset the PID as needed and
+   send a zero ramp target so stored controller state cannot continue driving.
 
-```text
-error       = target - measured
-integral   += error * dt_seconds
-derivative  = (error - previous_error) / dt_seconds
-current raw = kp * error + ki * integral + kd * derivative
-```
+The default PID gains are in `Core/Src/position_control.c` (`kp=20`, `ki=0.5`,
+`kd=0.2`). Tune cautiously: a small proportional response can fail to overcome
+friction, while excess integral action at a mechanical stop can hold current
+there. Stall handling currently freezes integral when feedback speed is within
+±3 RPM and position error exceeds 1 degree. Check that threshold and tune gains
+against the actual mechanism before relying on it.
 
-Default gains in `Core/Src/position_control.c` are `kp = 20`, `ki = 0.5`, and
-`kd = 0.2`. The first derivative sample is zero. The integral is bounded by
-`PID_DEFAULT_INTEGRAL_LIMIT` (600 degree-seconds); the PID output is clamped
-symmetrically to `CURRENT_LIMIT_RAW`.
+The current ramp defaults to 20000 raw counts/s. Both the ramp module and the
+PID output limit clamp to the C610 protocol range, ±10000 raw counts; no lower
+software current cap is configured. Add a lower application limit if needed
+for a particular bench setup.
 
-The C610 command scale is ±10000 raw counts for ±10 A, so one count is 1 mA.
-`CURRENT_LIMIT_RAW` in `Core/Inc/current_control.h` defaults to 1200, limiting
-the request and ramped setpoint to ±1.2 A. `CURRENT_RAMP_RAW_PER_S` defaults to
-20000 raw counts/s (20 counts/ms). At that rate, a ramp from zero to 1000 raw
-counts (1.0 A) takes about 50 ms. The PID produces a target; the current
-controller separately moves the transmitted setpoint toward that target.
+## Serial monitor and build
 
-Anti-windup freezes integral accumulation when the output is saturated and the
-error would push it farther into saturation. It also freezes integration when
-the motor is detected as stalled: reported rotor speed is within ±3 RPM while
-position error exceeds 1 output degree. This is a stall heuristic, not a
-hardware limit switch: proportional current may still be applied up to the
-current cap while the mechanism is against a stop.
+`setup()` initializes Nucleo `COM1` at 115200 baud, 8 data bits, no parity, one
+stop bit, and no flow control. The current `main.c` does not select a log port
+or emit periodic `printf` diagnostics, so there is no runtime status text to
+expect on the serial monitor.
 
-## Bench/gripper test flow
+Build and flash the STM32G474RE target from the repository's STM32CubeIDE
+project. The application source does not define a standalone command-line
+build invocation.
 
-1. `setup()` configures HAL, clocks, GPIO, FDCAN, the feedback filter, user
-   button and green LED, then creates the motor with command ID `0x200` and
-   feedback ID `0x201`.
-2. The first valid feedback reading sets the position target to the current
-   measured output angle, so the initial action is to hold the startup
-   position. This is not a homing procedure.
-3. Each user-button press advances the target by `GRIPPER_TARGET_STEP_DEG`
-   (5 output degrees in `Core/Src/main.c`). The example does not enforce a
-   gripper travel range.
-4. The main loop updates the PID and current ramp using elapsed HAL tick time.
-   Commands are queued only while feedback is fresh and the motor interlock is
-   inactive.
-5. Feedback is stale if no valid frame has arrived yet or the last update is
-   older than `MOTOR_STALE_MS` (100 ms). Stale feedback resets PID state,
-   requests zero current, and suppresses command transmission. Activating the
-   interlock likewise requests zero current and prevents transmission. The
-   current ramp still applies to the zero request.
+## Bench safety
 
-The current `main.c` test loop explicitly sets the software interlock inactive
-each iteration. The interlock API and checks remain in the motor command path,
-but this example does not provide a user control for activating it.
+Secure the motor and gripper and keep a power cutoff ready before applying
+current. Start with a lower `BENCH_CURRENT_RAW`, verify the direction, and
+increase cautiously. The firmware permits the full ±10 A C610 protocol range;
+the current default is 1.2 A. Watch for binding and mechanical-stop contact,
+and monitor motor and ESC temperature, especially at higher currents. The
+feedback timeout and interlock prevent further nonzero commands but do not
+replace an independent cutoff or mechanical limits.
 
-## Repository layout
+## Relevant source files
 
-| Path | Purpose |
-| --- | --- |
-| `Core/Src/main.c`, `Core/Inc/main.h` | Clock/peripheral initialization, test loop, button and FDCAN callbacks |
-| `Core/Src/motor.c`, `Core/Inc/motor.h` | Motor state, feedback decoding/validation, encoder unwrapping, CAN command packing, safety checks |
-| `Core/Src/position_control.c`, `Core/Inc/position_control.h` | Discrete position PID and tuning state |
-| `Core/Src/current_control.c`, `Core/Inc/current_control.h` | Current clamp and time-based ramp |
-| `Core/Src/stm32g4xx_hal_msp.c`, `Core/Src/stm32g4xx_it.c` | HAL peripheral setup and interrupt handlers |
-| `Core/Inc/stm32g4xx_hal_conf.h`, `Core/Inc/stm32g4xx_it.h` | HAL configuration and interrupt declarations |
-| `Core/Startup/` | STM32G474 startup code |
-| `Drivers/STM32G4xx_HAL_Driver/` | STM32G4 HAL and LL drivers |
-| `Drivers/CMSIS/` | CMSIS core and STM32G4 device headers |
-| `Drivers/BSP/STM32G4xx_Nucleo/` | NUCLEO-G474RE board support package |
-| `robocon-motorlib.ioc` | STM32CubeMX peripheral, pin, clock, and FDCAN configuration |
-| `.project`, `.cproject` | STM32CubeIDE project and GNU toolchain build settings |
-| `docs/position_pid.md` | Expanded PID equations, units, example calculation, and tuning notes |
-
-## Build and bring-up notes
-
-This repository contains STM32CubeIDE project metadata (`.project` and
-`.cproject`) and the CubeMX configuration (`robocon-motorlib.ioc`). No
-standalone `Makefile` or repository-specific command-line build script is
-present. Open/import the project in STM32CubeIDE and use its managed project
-build and flash workflow.
-
-For first motion tests, mechanically secure the motor/gripper and keep the
-current cap enabled. Start with low PID gains (typically begin with `ki` and
-`kd` at zero), increase `kp` cautiously, and add integral/derivative action
-only as needed. Keep targets inside the gripper's actual travel. Repeated
-5-degree button steps can exceed that range, and pressing a mechanical hard
-stop can heat or stress the motor even though current is capped and stall
-integration is frozen. Calibrate or home the mechanism separately if an
-absolute gripper angle is required.
+- `Core/Inc/main.h`, `Core/Src/main.c` — HAL/BSP setup, FDCAN configuration,
+  bench command and button handling.
+- `Core/Inc/motor.h`, `Core/Src/motor.c` — motor state, encoder feedback,
+  interlock, command clamp/packing, and timeout handling.
+- `Core/Inc/current_control.h`, `Core/Src/current_control.c` — protocol-bounded
+  current ramp.
+- `Core/Inc/position_control.h`, `Core/Src/position_control.c` — position PID
+  calculation and tuning state.

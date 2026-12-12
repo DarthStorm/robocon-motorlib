@@ -3,9 +3,9 @@
 
 // Motor instance
 Motor motor;
-#define GRIPPER_TARGET_STEP_DEG 5.0f
-static uint8_t position_target_initialized;
-static uint32_t current_control_last_tick_ms;
+#define BENCH_CURRENT_RAW       1200
+#define BENCH_CURRENT_DIRECTION -1  /* Use +1 or -1 for the initial direction. */
+static int16_t motor_command_direction = BENCH_CURRENT_DIRECTION;
 
 COM_InitTypeDef BspCOMInit;
 
@@ -190,7 +190,6 @@ void setup(void) {
 
     // Motor commands use ID 0x200; feedback is expected on ID 0x201.
     motor = create_motor(0x200, 0x201);
-    current_control_last_tick_ms = HAL_GetTick();
 
     // Start FDCAN peripheral.
     if (HAL_FDCAN_Start(&hfdcan1) != HAL_OK)
@@ -209,39 +208,28 @@ void setup(void) {
 }
 
 void loop(void) {
-    uint32_t now_ms = HAL_GetTick();
-    uint32_t elapsed_ms = now_ms - current_control_last_tick_ms;
-    current_control_last_tick_ms = now_ms;
-
-    // The first valid encoder reading becomes the initial hold position.
-    if (motor.has_valid_feedback && !position_target_initialized) {
-        set_motor_position_target_deg(&motor, get_motor_output_angle_deg(&motor));
-        position_target_initialized = 1U;
-    }
-
-    // Each button press advances the gripper target by a tunable output angle.
+    // Each press toggles direction. Holding PC13 enables the direct command.
     if (BspButtonState == BUTTON_PRESSED) {
         BspButtonState = BUTTON_RELEASED;
-        if (position_target_initialized) {
-            set_motor_position_target_deg(
-                &motor, motor.position_pid.target_deg + GRIPPER_TARGET_STEP_DEG);
-        }
+        motor_command_direction = -motor_command_direction;
     }
 
-    // PC13 is the Nucleo user button on this board.
-    // This example leaves the software interlock inactive.
-    set_motor_interlock(&motor, 0U);
+    // PC13 high means held. Release, interlock, or timeout clears command_raw.
+    uint8_t motor_command_requested =
+        (BSP_PB_GetState(BUTTON_USER) == GPIO_PIN_SET);
+    uint8_t feedback_timed_out = check_motor_feedback_timeout(&motor);
 
-    // PID current request flows through the existing clamp and current ramp.
-    update_motor_position_control(&motor, elapsed_ms);
-
-    // Advance at the measured loop interval; the controller applies a fixed rate.
-    update_motor_current_ramp(&motor, elapsed_ms);
+    if (!motor_command_requested || motor.interlock_active || feedback_timed_out) {
+        stop_motor(&motor);
+    } else {
+        set_motor_command(
+            &motor,
+            (int16_t)(motor_command_direction * BENCH_CURRENT_RAW));
+    }
 
     // Only queue a command when the interlock is inactive
     // and feedback is recent.
-    if (!motor.interlock_active &&
-        !check_motor_feedback_timeout(&motor))
+    if (!motor.interlock_active && !feedback_timed_out)
     {
         if (send_motor_command(&hfdcan1, &motor) != HAL_OK)
         {

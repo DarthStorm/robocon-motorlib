@@ -2,10 +2,10 @@
 
 static int16_t clamp_current_raw(int32_t current_raw)
 {
-    if (current_raw > CURRENT_LIMIT_RAW)
-        return CURRENT_LIMIT_RAW;
-    if (current_raw < -CURRENT_LIMIT_RAW)
-        return -CURRENT_LIMIT_RAW;
+    if (current_raw > C610_CURRENT_MAX_RAW)
+        return C610_CURRENT_MAX_RAW;
+    if (current_raw < -C610_CURRENT_MAX_RAW)
+        return -C610_CURRENT_MAX_RAW;
     return (int16_t)current_raw;
 }
 
@@ -26,7 +26,7 @@ int16_t current_controller_update(CurrentController *controller, uint32_t elapse
     if (controller == 0)
         return 0;
 
-    /* Limit the existing value too, so every emitted setpoint obeys the cap. */
+    /* Keep every ramped setpoint inside the C610 command protocol range. */
     controller->setpoint_raw = clamp_current_raw(controller->setpoint_raw);
     difference = (int32_t)controller->target_raw - controller->setpoint_raw;
     if (difference == 0)

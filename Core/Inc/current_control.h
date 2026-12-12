@@ -3,8 +3,8 @@
 
 #include <stdint.h>
 
-/* C610 current command scale: +/-10000 raw counts represents +/-10 A. */
-#define CURRENT_LIMIT_RAW       1200
+/* C610 protocol range: +/-10000 raw counts represents +/-10 A. */
+#define C610_CURRENT_MAX_RAW    10000
 #define CURRENT_RAMP_RAW_PER_S  20000U
 
 typedef struct {
@@ -13,7 +13,7 @@ typedef struct {
     uint32_t fractional_raw_ms;
 } CurrentController;
 
-/* Set a requested current; the target is symmetrically clamped to the limit. */
+/* Set a requested current; the target is clamped to the C610 protocol range. */
 void current_controller_set_target(CurrentController *controller, int32_t target_raw);
 
 /* Move the setpoint toward the target using elapsed milliseconds. */
