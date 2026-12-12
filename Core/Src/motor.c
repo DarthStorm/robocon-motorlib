@@ -16,6 +16,10 @@ Motor create_motor(uint16_t can_id, uint16_t feedback_can_id) {
     motor.can_id = can_id;
     motor.feedback_can_id = feedback_can_id;
     motor.command_raw = 0;
+    motor.current_controller.target_raw = 0;
+    motor.current_controller.setpoint_raw = 0;
+    motor.current_controller.fractional_raw_ms = 0U;
+    position_controller_init(&motor.position_pid);
     motor.interlock_active = 0;
     motor.has_valid_feedback = 0;
     motor.last_update_ms = 0;
@@ -75,8 +79,29 @@ void read_motor_feedback(Motor * motor, uint8_t * data) {
         return;
 
     // combine two numbers into 1: 0x12 and 0x34 -> 0x1234
-    motor -> encoder_angle =
-        ((uint16_t) data[0] << 8) | data[1];
+    uint16_t new_encoder_angle =
+        (uint16_t)((((uint16_t)data[0] << 8) | data[1]) & 0x1FFFU);
+
+    /*
+     * Unwrap the 13-bit rotor encoder using the shortest signed step per frame.
+     * A valid sample interval must be short enough that the rotor cannot move
+     * half a revolution or more; otherwise direction across wrap is ambiguous.
+     */
+    if (!motor->encoder_initialized)
+    {
+        motor->encoder_unwrapped_ticks = new_encoder_angle;
+        motor->encoder_initialized = 1U;
+    }
+    else
+    {
+        int32_t delta = (int32_t)new_encoder_angle - motor->encoder_angle;
+        if (delta > 4095)
+            delta -= 8192;
+        else if (delta < -4096)
+            delta += 8192;
+        motor->encoder_unwrapped_ticks += delta;
+    }
+    motor->encoder_angle = new_encoder_angle;
 
     motor -> speed_rpm =
         (int16_t)(((uint16_t) data[2] << 8) | data[3]);
@@ -159,13 +184,13 @@ void set_motor_interlock(Motor * motor, uint8_t active) {
     motor -> interlock_active = (active != 0U);
 
     if (active) {
-        motor -> command_raw = 0;
+        current_controller_set_target(&motor->current_controller, 0);
     }
 }
 
 
 /**
- * @brief Sets the requested motor command to zero.
+ * @brief Requests zero current; the output setpoint ramps down to zero.
  *
  * This changes the software command only.
  *
@@ -173,28 +198,97 @@ void set_motor_interlock(Motor * motor, uint8_t active) {
  */
 void stop_motor(Motor * motor) {
     if (motor != NULL)
-        motor -> command_raw = 0;
+        current_controller_set_target(&motor->current_controller, 0);
 }
 
 /**
- * @brief Sets a clamped motor command.
+ * @brief Sets the requested current target; the controller clamps and ramps it.
  *
  * @param motor       Pointer to the motor structure.
- * @param command_raw Requested raw CAN motor command.
+ * @param command_raw Requested C610 current in raw counts (10000 = 10 A).
  */
 void set_motor_command(Motor * motor, int16_t command_raw) {
     if (motor == NULL)
         return;
 
-    if (motor -> interlock_active) {
-        motor -> command_raw = 0;
+    if (motor -> interlock_active)
+        command_raw = 0;
+
+    current_controller_set_target(&motor->current_controller, command_raw);
+}
+
+/** Advances the capped current output using the elapsed control time. */
+void update_motor_current_ramp(Motor *motor, uint32_t elapsed_ms) {
+    if (motor == NULL)
+        return;
+
+    motor->command_raw = current_controller_update(
+        &motor->current_controller, elapsed_ms);
+}
+
+/*
+ * Convert unwrapped rotor ticks to continuous output-shaft degrees:
+ *   rotor revolutions = ticks / 8192
+ *   output revolutions = rotor revolutions / 36 (gear reduction)
+ *   output degrees = output revolutions * 360
+ */
+float get_motor_output_angle_deg(const Motor *motor) {
+    int64_t encoder_ticks;
+    uint32_t primask;
+
+    if (motor == NULL || !motor->encoder_initialized)
+        return 0.0f;
+
+    /* Keep the 64-bit encoder read coherent against the CAN receive ISR. */
+    primask = __get_PRIMASK();
+    __disable_irq();
+    encoder_ticks = motor->encoder_unwrapped_ticks;
+    __set_PRIMASK(primask);
+
+    return (float)encoder_ticks * 360.0f /
+           (8192.0f * 36.0f);
+}
+
+void set_motor_position_target_deg(Motor *motor, float target_deg) {
+    if (motor == NULL)
+        return;
+
+    position_controller_set_target(&motor->position_pid, target_deg);
+}
+
+void update_motor_position_control(Motor *motor, uint32_t elapsed_ms) {
+    float measured_deg;
+    float error_deg;
+    uint8_t stalled;
+    int16_t current_target_raw;
+
+    if (motor == NULL)
+        return;
+
+    /* Avoid interpreting a zero-tick interval as a zero-current request. */
+    if (elapsed_ms == 0U)
+        return;
+
+    if (motor->interlock_active || check_motor_feedback_timeout(motor))
+    {
+        current_controller_set_target(&motor->current_controller, 0);
+        position_controller_reset(&motor->position_pid);
         return;
     }
 
-    if (command_raw > MOTOR_COMMAND_MAX_RAW)
-        command_raw = MOTOR_COMMAND_MAX_RAW;
-    else if (command_raw < -MOTOR_COMMAND_MAX_RAW)
-        command_raw = -MOTOR_COMMAND_MAX_RAW;
+    measured_deg = get_motor_output_angle_deg(motor);
+    error_deg = motor->position_pid.target_deg - measured_deg;
 
-    motor -> command_raw = command_raw;
+    /* Near-zero rotor speed with persistent angle error indicates contact/stall. */
+    stalled = ((motor->speed_rpm >= -3 && motor->speed_rpm <= 3) &&
+               (error_deg > 1.0f || error_deg < -1.0f));
+
+    /* PID calculates a capped current request; set_motor_command stores it as
+     * the target for the existing current limiter/ramp, never as a CAN payload. */
+    current_target_raw = position_controller_update(
+        &motor->position_pid,
+        measured_deg,
+        (float)elapsed_ms / 1000.0f,
+        stalled);
+    set_motor_command(motor, current_target_raw);
 }

@@ -3,8 +3,9 @@
 
 // Motor instance
 Motor motor;
-#define MOTOR_TEST_COMMAND_RAW 1000
-static int16_t motor_command_direction = -1;
+#define GRIPPER_TARGET_STEP_DEG 5.0f
+static uint8_t position_target_initialized;
+static uint32_t current_control_last_tick_ms;
 
 COM_InitTypeDef BspCOMInit;
 
@@ -13,12 +14,6 @@ __IO uint32_t BspButtonState = BUTTON_RELEASED; // volatile
 // CAN receive variables
 FDCAN_RxHeaderTypeDef rxHeader;
 uint8_t rxData[8];
-static volatile uint32_t feedback_frames_received;
-static volatile uint32_t invalid_feedback_frames;
-static volatile uint32_t feedback_read_errors;
-static uint32_t tx_messages_queued;
-static uint32_t tx_queue_errors;
-static HAL_StatusTypeDef last_tx_status = HAL_OK;
 
 /**
 - @brief  Configures the system clock.
@@ -47,6 +42,7 @@ void SystemClock_Config(void) {
     RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
     RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
     RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI;
+    /* 16 MHz HSI / 4 * 85 / 2 = 170 MHz system clock. */
     RCC_OscInitStruct.PLL.PLLM = RCC_PLLM_DIV4;
     RCC_OscInitStruct.PLL.PLLN = 85;
     RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV2;
@@ -100,16 +96,24 @@ FDCAN_HandleTypeDef hfdcan1;
 
 static void MX_FDCAN1_Init(void) {
     hfdcan1.Instance = FDCAN1;
+    /* Use the peripheral clock directly, with classic CAN in normal mode. */
     hfdcan1.Init.ClockDivider = FDCAN_CLOCK_DIV1;
     hfdcan1.Init.FrameFormat = FDCAN_FRAME_CLASSIC;
     hfdcan1.Init.Mode = FDCAN_MODE_NORMAL;
     hfdcan1.Init.AutoRetransmission = DISABLE;
     hfdcan1.Init.TransmitPause = DISABLE;
     hfdcan1.Init.ProtocolException = DISABLE;
-    hfdcan1.Init.NominalPrescaler = 17;
+    /*
+     * FDCAN uses PCLK1 at 170 MHz (see HAL_FDCAN_MspInit).
+     * 170 MHz / prescaler 10 = 17 MHz time-quantum clock (58.8 ns/TQ).
+     * Each bit is Sync(1) + Segment1(14) + Segment2(2) = 17 TQ,
+     * so the nominal bit rate is 17 MHz / 17 = 1 Mbit/s.
+     */
+    hfdcan1.Init.NominalPrescaler = 10;
     hfdcan1.Init.NominalSyncJumpWidth = 1;
-    hfdcan1.Init.NominalTimeSeg1 = 7;
+    hfdcan1.Init.NominalTimeSeg1 = 14;
     hfdcan1.Init.NominalTimeSeg2 = 2;
+    /* Data-phase timings are required by HAL; classic CAN does not use them. */
     hfdcan1.Init.DataPrescaler = 1;
     hfdcan1.Init.DataSyncJumpWidth = 1;
     hfdcan1.Init.DataTimeSeg1 = 1;
@@ -138,6 +142,7 @@ int main(void) {
 
 void FDCAN_Filter_Init(void) {
     FDCAN_FilterTypeDef sFilterConfig = {0};
+    /* Route only standard ID 0x201 feedback frames to receive FIFO 0. */
     sFilterConfig.IdType = FDCAN_STANDARD_ID;
     sFilterConfig.FilterIndex = 0;
     sFilterConfig.FilterType = FDCAN_FILTER_MASK;
@@ -156,7 +161,7 @@ void FDCAN_Filter_Init(void) {
 
 
 void setup(void) {
-    // Initialise STM32 HAL and hardware.
+    // Initialise HAL, clocks, GPIO, FDCAN timing, and the receive filter.
     HAL_Init();
 
     SystemClock_Config();
@@ -172,7 +177,6 @@ void setup(void) {
     if (BSP_COM_Init(COM1, &BspCOMInit) != BSP_ERROR_NONE) {
         Error_Handler();
     }
-    BSP_COM_SelectLogPort(COM1);
 
     BSP_LED_Init(LED_GREEN);
     BSP_LED_Off(LED_GREEN);
@@ -184,8 +188,9 @@ void setup(void) {
     }
     BSP_PB_Init(BUTTON_USER, BUTTON_MODE_EXTI);
 
-    // Initialise motor CAN identifiers.
+    // Motor commands use ID 0x200; feedback is expected on ID 0x201.
     motor = create_motor(0x200, 0x201);
+    current_control_last_tick_ms = HAL_GetTick();
 
     // Start FDCAN peripheral.
     if (HAL_FDCAN_Start(&hfdcan1) != HAL_OK)
@@ -201,102 +206,55 @@ void setup(void) {
     {
         Error_Handler();
     }
-
-    printf("\r\nMotor controller ready: CAN TX=0x200 RX=0x201, 115200 baud\r\n");
 }
 
 void loop(void) {
+    uint32_t now_ms = HAL_GetTick();
+    uint32_t elapsed_ms = now_ms - current_control_last_tick_ms;
+    current_control_last_tick_ms = now_ms;
+
+    // The first valid encoder reading becomes the initial hold position.
+    if (motor.has_valid_feedback && !position_target_initialized) {
+        set_motor_position_target_deg(&motor, get_motor_output_angle_deg(&motor));
+        position_target_initialized = 1U;
+    }
+
+    // Each button press advances the gripper target by a tunable output angle.
     if (BspButtonState == BUTTON_PRESSED) {
         BspButtonState = BUTTON_RELEASED;
-        motor_command_direction = -motor_command_direction;
-        printf("Button pressed; direction=%d\r\n", motor_command_direction);
+        if (position_target_initialized) {
+            set_motor_position_target_deg(
+                &motor, motor.position_pid.target_deg + GRIPPER_TARGET_STEP_DEG);
+        }
     }
 
     // PC13 is the Nucleo user button on this board.
-    // HIGH while pressed means a motor command may be requested.
-    uint8_t motor_command_requested =
-        (BSP_PB_GetState(BUTTON_USER) == GPIO_PIN_SET);
-
+    // This example leaves the software interlock inactive.
     set_motor_interlock(&motor, 0U);
 
-    if (motor_command_requested) {
-        set_motor_command(
-            &motor,
-            (int16_t)(motor_command_direction * MOTOR_TEST_COMMAND_RAW));
-    } else {
-        stop_motor(&motor);
-    }
+    // PID current request flows through the existing clamp and current ramp.
+    update_motor_position_control(&motor, elapsed_ms);
 
-    // Check whether motor feedback has timed out.
-    uint8_t feedback_timed_out = check_motor_feedback_timeout(&motor);
-    if (feedback_timed_out) {
-        stop_motor(&motor);
-    }
+    // Advance at the measured loop interval; the controller applies a fixed rate.
+    update_motor_current_ramp(&motor, elapsed_ms);
 
     // Only queue a command when the interlock is inactive
     // and feedback is recent.
-    if (!motor.interlock_active && !feedback_timed_out) {
-        last_tx_status = send_motor_command(&hfdcan1, &motor);
-        if (last_tx_status != HAL_OK) {
-            tx_queue_errors++;
+    if (!motor.interlock_active &&
+        !check_motor_feedback_timeout(&motor))
+    {
+        if (send_motor_command(&hfdcan1, &motor) != HAL_OK)
+        {
             BSP_LED_Off(LED_GREEN);
-        } else {
-            tx_messages_queued++;
+        }
+        else
+        {
             BSP_LED_On(LED_GREEN);
         }
-    } else {
-        BSP_LED_Off(LED_GREEN);
     }
-
-    static uint32_t last_status_log_ms;
-    uint32_t now_ms = HAL_GetTick();
-    if ((now_ms - last_status_log_ms) >= 1000U) {
-        last_status_log_ms = now_ms;
-
-        FDCAN_ProtocolStatusTypeDef protocol_status = {0};
-        FDCAN_ErrorCountersTypeDef error_counters = {0};
-        HAL_StatusTypeDef protocol_status_result =
-            HAL_FDCAN_GetProtocolStatus(&hfdcan1, &protocol_status);
-        HAL_StatusTypeDef error_counters_result =
-            HAL_FDCAN_GetErrorCounters(&hfdcan1, &error_counters);
-        uint32_t feedback_age_ms = motor.has_valid_feedback
-            ? now_ms - motor.last_update_ms
-            : UINT32_MAX;
-
-        printf(
-            "t=%lu btn=%s dir=%d cmd=%d fb=%lu age=%lu rpm=%d cur=%d "
-            "txq=%lu txerr=%lu lasttx=%d free=%lu busoff=%lu "
-            "tec=%lu rec=%lu lec=%lu\r\n",
-            (unsigned long)now_ms,
-            motor_command_requested ? "held" : "released",
-            motor_command_direction,
-            motor.command_raw,
-            (unsigned long)feedback_frames_received,
-            (unsigned long)feedback_age_ms,
-            motor.speed_rpm,
-            motor.current_raw,
-            (unsigned long)tx_messages_queued,
-            (unsigned long)tx_queue_errors,
-            (int)last_tx_status,
-            (unsigned long)HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan1),
-            (unsigned long)(protocol_status_result == HAL_OK
-                ? protocol_status.BusOff
-                : UINT32_MAX),
-            (unsigned long)(error_counters_result == HAL_OK
-                ? error_counters.TxErrorCnt
-                : UINT32_MAX),
-            (unsigned long)(error_counters_result == HAL_OK
-                ? error_counters.RxErrorCnt
-                : UINT32_MAX),
-            (unsigned long)(protocol_status_result == HAL_OK
-                ? protocol_status.LastErrorCode
-                : UINT32_MAX));
-        if (invalid_feedback_frames != 0U || feedback_read_errors != 0U) {
-            printf(
-                "RX invalid=%lu read_errors=%lu\r\n",
-                (unsigned long)invalid_feedback_frames,
-                (unsigned long)feedback_read_errors);
-        }
+    else
+    {
+        BSP_LED_Off(LED_GREEN);
     }
 
     // Add other non-blocking application tasks here.
@@ -320,7 +278,7 @@ void HAL_FDCAN_RxFifo0Callback(
     FDCAN_HandleTypeDef *hfdcan,
     uint32_t RxFifo0ITs)
 {
-    // Only handle new FIFO0 messages from FDCAN1.
+    // Called by HAL for FIFO0 events; ignore other FDCAN instances.
     if (hfdcan != &hfdcan1)
         return;
 
@@ -333,7 +291,6 @@ void HAL_FDCAN_RxFifo0Callback(
                 &rxHeader,
                 rxData) != HAL_OK)
         {
-            feedback_read_errors++;
             return;
         }
 
@@ -341,9 +298,6 @@ void HAL_FDCAN_RxFifo0Callback(
         if (validate_motor_feedback(&motor, &rxHeader))
         {
             read_motor_feedback(&motor, rxData);
-            feedback_frames_received++;
-        } else {
-            invalid_feedback_frames++;
         }
     }
 }
