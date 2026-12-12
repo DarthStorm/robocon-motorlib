@@ -1,59 +1,120 @@
 # robocon-motorlib
 
-STM32G474RE firmware for testing a motor over classic CAN. It initializes the
-Nucleo board, sends a motor command while the user button is held, and reads
-motor feedback.
+STM32G474RE firmware for a NUCLEO-G474RE bench test of a RoboMaster M2006
+motor with a C610 ESC. The active control loop sends a direct constant current
+command over classic CAN through FDCAN1. Position PID and current ramp modules
+remain available but are bypassed by the active bench loop.
 
-## Hardware
+## Hardware and CAN protocol
 
-- Board: NUCLEO-G474RE.
-- An external CAN transceiver is required between the MCU and the CAN bus.
-  Connect FDCAN1 TX to the transceiver TX input (PA12), FDCAN1 RX to its RX
-  output (PA11), and connect CANH/CANL to the bus. Do not connect CANH/CANL
-  directly to MCU pins.
-- Use a common ground, correct CANH/CANL polarity, and appropriate bus
-  termination. With power off, a correctly terminated bus commonly measures
-  about 60 ohms across CANH and CANL.
-- CAN settings: classic CAN, 1 Mbps, standard identifiers.
-- This firmware sends commands on ID `0x200` and expects feedback on ID
-  `0x201`. The connected controller must use this protocol and bitrate.
+- MCU: STM32G474RE, system clock configured to 170 MHz.
+- FDCAN1: classic CAN at 1 Mbit/s. Current nominal settings are prescaler 10,
+  segment 1 = 14, segment 2 = 2, SJW = 1, and PCLK1 kernel clock at 170 MHz.
+- Connect FDCAN1 TX/RX (PA12/PA11) through an external CAN transceiver to the
+  CAN bus.
+- Motor command: standard CAN ID `0x200`. Feedback: standard CAN ID `0x201`,
+  accepted into RX FIFO0.
+- The command is an 8-byte classic CAN data frame. Its signed raw current is
+  packed most-significant byte first into bytes 0 and 1; the other bytes are
+  zero.
+- C610 scale: ±10000 raw counts = ±10 A, or 1 mA per raw count. The software
+  command clamp now uses this protocol range; there is no 1200-count (1.2 A)
+  software cap.
 
-## Behavior
+## Direct bench test
 
-- On startup, the green LED flashes three times.
-- Hold the Nucleo user button (PC13) to request the test command. Releasing it
-  sets the software command to zero. Each new button press reverses direction.
-- The test command magnitude is 1000 raw units; motor commands are clamped to
-  +/-16384 in `motor.c`.
-- Commands are sent only while valid feedback is fresh (no older than 100 ms).
-  If feedback is missing or stale, the software command is cleared and command
-  transmission stops.
-- The green LED is on when a command frame is successfully queued for CAN
-  transmission. This does not confirm that the frame reached or was
-  acknowledged by the motor controller.
+The settings near the top of `Core/Src/main.c` are:
 
-The command frame is 8 bytes: the signed command is sent big-endian in bytes
-0-1; bytes 2-7 are zero. Feedback bytes are decoded as encoder angle (0-1),
-speed RPM (2-3), current (4-5), and temperature (6).
+```c
+#define BENCH_CURRENT_RAW       1200
+#define BENCH_CURRENT_DIRECTION 1
+```
 
-## Serial diagnostics
+`BENCH_CURRENT_RAW` is the requested magnitude; `BENCH_CURRENT_DIRECTION`
+must be `+1` or `-1`. The setter clamps the signed result to ±10000 raw counts.
+The Nucleo user button on PC13 is configured for EXTI. Each press toggles the
+direction, and holding the button enables the command. Releasing the button
+calls `stop_motor()` and immediately sets `command_raw` to zero. The button's
+pressed state is read as `GPIO_PIN_SET`.
 
-COM1 is configured for 115200 baud, 8 data bits, no parity, and 1 stop bit.
-Open the Nucleo ST-Link virtual COM port in a serial monitor with those
-settings. The firmware prints a status line about once per second, including
-button state, direction, command, feedback count and age, CAN TX queue
-statistics, and FDCAN error counters. Button presses are logged immediately.
+`MOTOR_STALE_MS` is 100 ms. If no valid `0x201` feedback has arrived, or the
+last valid feedback is older than this timeout, the loop clears `command_raw`
+and skips transmission. `set_motor_interlock()` also clears the command when
+the interlock is activated, and `send_motor_command()` refuses to transmit
+while it is active. The loop no longer resets the interlock inactive on every
+iteration; it starts inactive from `create_motor()` and remains available to
+application code.
 
-`txq` counts messages accepted into the STM32 transmit queue; it is not a
-count of successful transmissions on the bus. If feedback age keeps
-increasing, or the CAN error counters rise, check the transceiver, wiring,
-termination, and bitrate before changing the feedback timeout.
+When the button is released but feedback is fresh and the interlock is clear,
+the loop can send a zero-current frame. The green LED indicates whether the
+frame was queued to the FDCAN TX FIFO, not whether the ESC received it or the
+motor moved.
 
-## Build and flash
+## Re-enabling PID and current ramp
 
-Open this directory as an STM32CubeIDE project, select the `Debug` build
-configuration, and build the project. Flash and run it using the provided
-`robocon-motorlib Debug.launch` configuration or the IDE's STM32 debug action.
+The modules are in `Core/Inc/position_control.h`,
+`Core/Src/position_control.c`, `Core/Inc/current_control.h`, and
+`Core/Src/current_control.c`. `Motor` contains both controller states, and
+`create_motor()` initializes them. The active `main.c` loop currently does not
+call the PID or ramp update functions.
 
-For initial testing, keep the motor mechanically safe (for example, lift the
-wheel clear) and be ready to remove motor power.
+To restore position control:
+
+1. After valid encoder feedback arrives, set the initial hold angle with
+   `set_motor_position_target_deg()`; adjust later targets with the same API.
+2. `motor.c` unwraps the 13-bit rotor encoder (8192 counts per revolution) and
+   converts it to output-shaft degrees using the 36:1 gearbox:
+   `unwrapped_ticks * 360 / (8192 * 36)`. Keep this coordinate consistent for
+   target and measured angle.
+3. In the loop, calculate elapsed milliseconds and call
+   `update_motor_position_control(&motor, elapsed_ms)`, followed by
+   `update_motor_current_ramp(&motor, elapsed_ms)`. The PID result becomes the
+   current-ramp target; the ramped output is stored in `command_raw` for the
+   existing CAN sender.
+4. Keep the held-button, `interlock_active`, and feedback-timeout checks ahead
+   of transmission. On release or a safety cutoff, reset the PID as needed and
+   send a zero ramp target so stored controller state cannot continue driving.
+
+The default PID gains are in `Core/Src/position_control.c` (`kp=20`, `ki=0.5`,
+`kd=0.2`). Tune cautiously: a small proportional response can fail to overcome
+friction, while excess integral action at a mechanical stop can hold current
+there. Stall handling currently freezes integral when feedback speed is within
+±3 RPM and position error exceeds 1 degree. Check that threshold and tune gains
+against the actual mechanism before relying on it.
+
+The current ramp defaults to 20000 raw counts/s. Both the ramp module and the
+PID output limit clamp to the C610 protocol range, ±10000 raw counts; no lower
+software current cap is configured. Add a lower application limit if needed
+for a particular bench setup.
+
+## Serial monitor and build
+
+`setup()` initializes Nucleo `COM1` at 115200 baud, 8 data bits, no parity, one
+stop bit, and no flow control. The current `main.c` does not select a log port
+or emit periodic `printf` diagnostics, so there is no runtime status text to
+expect on the serial monitor.
+
+Build and flash the STM32G474RE target from the repository's STM32CubeIDE
+project. The application source does not define a standalone command-line
+build invocation.
+
+## Bench safety
+
+Secure the motor and gripper and keep a power cutoff ready before applying
+current. Start with a lower `BENCH_CURRENT_RAW`, verify the direction, and
+increase cautiously. The firmware permits the full ±10 A C610 protocol range;
+the current default is 1.2 A. Watch for binding and mechanical-stop contact,
+and monitor motor and ESC temperature, especially at higher currents. The
+feedback timeout and interlock prevent further nonzero commands but do not
+replace an independent cutoff or mechanical limits.
+
+## Relevant source files
+
+- `Core/Inc/main.h`, `Core/Src/main.c` — HAL/BSP setup, FDCAN configuration,
+  bench command and button handling.
+- `Core/Inc/motor.h`, `Core/Src/motor.c` — motor state, encoder feedback,
+  interlock, command clamp/packing, and timeout handling.
+- `Core/Inc/current_control.h`, `Core/Src/current_control.c` — protocol-bounded
+  current ramp.
+- `Core/Inc/position_control.h`, `Core/Src/position_control.c` — position PID
+  calculation and tuning state.
